@@ -9,7 +9,7 @@
 
 #define AppName "Hidden Path"
 #define AppExe "HiddenPath.exe"
-#define AppVersion "1.2.1"
+#define AppVersion "1.2.2"
 #define TaskName "HiddenPathAutostart"
 #define XrayExe "hp-xray.exe"
 
@@ -73,7 +73,7 @@ Filename: "{app}\{#AppExe}"; Flags: nowait runascurrentuser; Check: WizardSilent
 Filename: "taskkill.exe"; Parameters: "/F /IM {#AppExe}"; Flags: runhidden; RunOnceId: "KillApp"
 Filename: "{app}\{#AppExe}"; Parameters: "--reset-proxy"; Flags: runhidden waituntilterminated; RunOnceId: "ResetProxy"
 Filename: "taskkill.exe"; Parameters: "/F /IM {#XrayExe}"; Flags: runhidden; RunOnceId: "KillXray"
-Filename: "taskkill.exe"; Parameters: "/F /IM winws.exe"; Flags: runhidden; RunOnceId: "KillWinws"
+Filename: "taskkill.exe"; Parameters: "/F /IM winws.exe /IM winws2.exe"; Flags: runhidden; RunOnceId: "KillWinws"
 Filename: "taskkill.exe"; Parameters: "/F /T /IM TgWsProxy*"; Flags: runhidden; RunOnceId: "KillTg"
 Filename: "net.exe"; Parameters: "stop WinDivert"; Flags: runhidden; RunOnceId: "StopWinDivert"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN {#TaskName} /F"; Flags: runhidden; RunOnceId: "DelTask"
@@ -104,7 +104,7 @@ begin
     Run(AppPath + '\{#AppExe}', '--reset-proxy');
   Run('taskkill.exe', '/F /IM {#AppExe}');
   Run('taskkill.exe', '/F /IM {#XrayExe}');
-  Run('taskkill.exe', '/F /IM winws.exe');
+  Run('taskkill.exe', '/F /IM winws.exe /IM winws2.exe');
   Run('taskkill.exe', '/F /T /IM TgWsProxy*');
   Sleep(800);
   Result := '';

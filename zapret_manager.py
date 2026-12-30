@@ -51,7 +51,7 @@ APP_TITLE = "Hidden Path"  # заголовок окна; по нему втор
 TASK = "HiddenPathAutostart"
 
 # обновления самой программы: последний релиз на GitHub, версия — в теге vX.Y
-APP_VERSION = "1.2.1"  # держать равной AppVersion в installer.iss
+APP_VERSION = "1.2.2"  # держать равной AppVersion в installer.iss
 APP_REPO = "NapsterFO/HiddenPath"
 APP_SETUP = "HiddenPath-Setup.exe"
 APP_PRIVATE = False
@@ -99,6 +99,7 @@ PROXY_BYPASS = ";".join(["localhost", "127.*", "10.*", "192.168.*"]
                         + [f"172.{i}.*" for i in range(16, 32)] + ["<local>"])
 INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
+WINWS = ("winws.exe", "winws2.exe")  # ядро zapret 1.x и 2.x (Flowseal перешёл на winws2 в релизе 2.0.0)
 USER_LIST = "list-general-user.txt"
 PLACEHOLDER = "domain.example.abc"
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}$")
@@ -153,8 +154,8 @@ def hide_console_windows():
 
 
 def winws_running():
-    out = sh(["tasklist", "/FI", "IMAGENAME eq winws.exe", "/NH"]).stdout
-    return "winws.exe" in out.lower()
+    out = sh(["tasklist", "/FI", "IMAGENAME eq winws*", "/NH"]).stdout.lower()
+    return any(name in out for name in WINWS)
 
 
 def valid_ports(text):
@@ -470,6 +471,29 @@ def link_title(link):
         return "ключ с ошибкой"
 
 
+def server_diag(link):
+    """Почему ключ не работает — фраза для журнала. Сервер Reality чужому клиенту показывает
+    сертификат сайта-маскировки: если он не от нашего SNI, настройки на сервере сменили."""
+    out, _, host = parse_vless(link)
+    port = out["settings"]["vnext"][0]["port"]
+    reality = out["streamSettings"].get("realitySettings")
+    new_key = "возьмите в 3x-ui новую ссылку подписки или ключ и вставьте во вкладке «Через VPN»"
+    try:
+        with socket.create_connection((host, port), timeout=6) as s:
+            if reality:
+                with SSL_CTX.wrap_socket(s, server_hostname=reality["serverName"]):
+                    pass
+    except ssl.SSLCertVerificationError:
+        return f"сервер работает, но ключ к нему больше не подходит — на сервере сменили настройки: {new_key}."
+    except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError):
+        return ("соединение с сервером обрывается — похоже, его блокирует провайдер: "
+                "смените в 3x-ui порт, SNI или IP.")
+    except OSError:
+        return (f"сервер не отвечает на порту {port} — он выключен, сменил адрес или порт "
+                "либо заблокирован провайдером.")
+    return f"сервер отвечает, но ключ не принимает — скорее всего, его сменили или удалили: {new_key}."
+
+
 def proxy_get():
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INET_KEY) as k:
@@ -612,6 +636,8 @@ class Engine:
         self.zbusy = False  # идёт операция с zapret (выставляет Api)
         self.request_restart = self.restart  # Api ставит в очередь zapret
         self._save_lock = threading.Lock()
+        self.sub_error = ""  # почему не обновилась подписка; пусто — всё в порядке
+        self._sub_next = 0   # после ошибки сами повторяем не раньше этого времени
 
     # ---------- служебное ----------
     def save(self):
@@ -635,7 +661,12 @@ class Engine:
         return first + [b for b in bats if b not in first]
 
     def stop(self):
-        sh(["taskkill", "/F", "/IM", "winws.exe"])
+        sh(["taskkill", "/F"] + [a for name in WINWS for a in ("/IM", name)])
+        # дождаться выхода: пока жив прежний winws2, новый с тем же фильтром не стартует
+        for _ in range(20):
+            if not winws_running():
+                break
+            time.sleep(0.1)
         for svc in ("WinDivert", "WinDivert14"):
             sh(["net", "stop", svc])
 
@@ -654,7 +685,7 @@ class Engine:
             if winws_running():
                 time.sleep(0.3)
                 hide_console_windows()
-                return True
+                return winws_running()  # мог сразу выйти с ошибкой
         return False
 
     def hidden_copy(self, bat):
@@ -1209,7 +1240,7 @@ class Engine:
         self.save()
         if self.server_probe() is None:  # ключ не работает — ищем живой
             if not self.vless_heal():  # не оставлять браузеры на мёртвом сервере
-                raise RuntimeError("VLESS не включён: сервер не отвечает ни по одному ключу.")
+                raise RuntimeError("VLESS не включён: нет рабочего ключа, причина — строкой выше.")
             name = link_title(self.cfg.get("vless_link", ""))
         self.vless_exclude_server()
         sites = self.cfg.get("vless_sites", [])
@@ -1236,17 +1267,45 @@ class Engine:
         if not self.cfg.get("sub_url"):
             return False
         hours = self.cfg.get("sub_interval", 12)
-        return time.time() - self.cfg.get("sub_time", 0) > hours * 3600
+        now = time.time()
+        return now > self._sub_next and now - self.cfg.get("sub_time", 0) > hours * 3600
+
+    def sub_auto(self):
+        """Обновить подписку без участия пользователя. Одну и ту же ошибку пишем в журнал
+        один раз и повторяем раз в час, а не при каждой фоновой проверке."""
+        before = self.sub_error
+        try:
+            self.sub_refresh()
+        except Exception as e:
+            self._sub_next = time.time() + 3600
+            if str(e) != before:
+                self.log(f"Подписка не обновилась: {e}")
 
     def sub_refresh(self):
         """Скачать ключи из подписки. Логин/пароль панели не нужны и не хранятся."""
+        try:
+            changed = self._sub_load()
+        except Exception as e:
+            self.sub_error = str(e)
+            raise
+        self.sub_error, self._sub_next = "", 0
+        return changed
+
+    def _sub_load(self):
         url = self.cfg.get("sub_url")
         if not url:
             return False
         req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
-        with urlopen(req, timeout=20) as r:  # с обычной проверкой TLS
-            body = r.read().strip()
-            hdr = r.headers
+        try:
+            with urlopen(req, timeout=20) as r:  # с обычной проверкой TLS
+                body = r.read().strip()
+                hdr = r.headers
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                raise RuntimeError(
+                    f"ссылка подписки больше не действует (ошибка {e.code}) — её сменили или удалили "
+                    "в 3x-ui. Скопируйте новую в панели и вставьте во вкладке «Через VPN»") from e
+            raise RuntimeError(f"сервер подписки ответил ошибкой {e.code}") from e
         try:
             text = base64.b64decode(body + b"=" * (-len(body) % 4), validate=True).decode()
         except (ValueError, UnicodeDecodeError):
@@ -1311,10 +1370,7 @@ class Engine:
         self.set_status("Ищу рабочий ключ…")
         self.log("Сервер не отвечает — ищу рабочий ключ…")
         if self.cfg.get("sub_url"):
-            try:
-                self.sub_refresh()
-            except Exception as e:
-                self.log(f"Подписка не обновилась: {e}")
+            self.sub_auto()
         start = self.cfg.get("vless_link")
         links = self.all_links()
         order = ([start] if start in links else []) + [l for l in links if l != start]
@@ -1341,9 +1397,8 @@ class Engine:
                 self.xray_start()
             except Exception:
                 pass
-        self.log("Ни один ключ не работает. Скорее всего, провайдер заблокировал сервер: "
-                 "смените в 3x-ui порт/SNI или IP — программа подхватит новые ключи "
-                 "из подписки сама. Остальной интернет работает как обычно.")
+        why = server_diag(start) if start else "ключей нет."
+        self.log(f"Ни один ключ не работает: {why} Остальной интернет работает как обычно.")
         self.set_status("VLESS: нет рабочих ключей")
         return False
 
@@ -1374,7 +1429,8 @@ class Engine:
                          f"выход в интернет с IP {d.get('ip')} (страна {d.get('loc')}).")
                 self.set_status("Сервер VLESS работает")
             elif tmp or not self.vless_heal():
-                self.log(f"Сервер не отвечает. Подробности — в {XRAY_DIR / 'xray.log'}")
+                if tmp:  # иначе причину уже записал vless_heal
+                    self.log("Ключ не работает: " + server_diag(self.cfg["vless_link"]))
                 self.set_status("Сервер VLESS не отвечает")
         finally:
             if tmp:
@@ -1385,10 +1441,7 @@ class Engine:
         if proxy_ours():
             self.proxy_off()  # остался после сбоя/выключения ПК — Xray сейчас не запущен
         if self.cfg.get("sub_url"):
-            try:
-                self.sub_refresh()
-            except Exception as e:
-                self.log(f"Подписка не обновилась: {e}")
+            self.sub_auto()
         if self.cfg.get("vless_enabled"):
             try:
                 self.vless_enable()
@@ -1597,7 +1650,7 @@ class Api:
                 if time.time() - last_health > 300 and not self._busy["vpn"]:
                     last_health = time.time()
                     if e.sub_due():
-                        self._work(e.sub_refresh, "vpn")
+                        self._work(e.sub_auto, "vpn")
                     elif e.cfg.get("vless_enabled") and e.xray_running():
                         if e.server_probe() is None and e.server_probe() is None:
                             self._work(e.vless_heal, "vpn")
@@ -1860,6 +1913,8 @@ class Api:
                     text += f" из {info['total'] / 1024 ** 3:.0f} ГБ"
             if info.get("expire"):
                 text += ", до " + time.strftime("%d.%m.%Y", time.localtime(info["expire"]))
+            if e.sub_error:
+                text += f". Не обновляется: {e.sub_error}."
         return {"keys": [{"title": link_title(l), "sub": link_id(l) in sub_ids} for l in links],
                 "active": active, "sub_set": bool(c.get("sub_url")), "sub_text": text,
                 "used_gb": used, "total_gb": info.get("total", 0) / 1024 ** 3,
